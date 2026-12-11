@@ -6,10 +6,7 @@ import struct
 import socket
 from typing import Optional, Dict, Any, Tuple, List
 
-from src.tls_crypto_analyzer import (
-    parse_tls_client_hello, parse_tls_server_hello
-)
-from src.quic_decrypt import decrypt_quic_initial, parse_crypto_frames
+from src.quic_decrypt import initial_version
 def parse_tls_client_hello_sni(tcp_payload: bytes) -> Optional[str]:
     """
     Parses a TLS ClientHello handshake record and extracts the SNI hostname.
@@ -134,6 +131,24 @@ def parse_dns_query(udp_payload: bytes) -> Optional[str]:
         
     return None
 
+def is_whatsapp_stun(msg_type: int, attributes: bytes) -> bool:
+    """WhatsApp call STUN fingerprint, seen in plaintext in real WhatsApp calls (2026-08).
+
+    WhatsApp uses custom message types 0x0801-0x0805 and unregistered
+    attributes 0x4002-0x4007. Standard ICE/TURN stacks (Meet, Zoom, WebRTC)
+    use neither, so port 3478 alone is not needed to recognise a call relay.
+    """
+    if msg_type & 0xFF00 == 0x0800:
+        return True
+    idx = 0
+    while idx + 4 <= len(attributes):
+        attr_type, attr_len = struct.unpack('!HH', attributes[idx:idx + 4])
+        if 0x4000 <= attr_type <= 0x40FF:
+            return True
+        idx += 4 + attr_len + (-attr_len % 4)
+    return False
+
+
 def _dns_name(data: bytes, offset: int) -> Tuple[Optional[str], int]:
     labels, jumped, next_offset, seen = [], False, offset, set()
     while offset < len(data):
@@ -239,7 +254,7 @@ def get_ip_header_offset(link_type: int, raw_frame: bytes) -> Tuple[Optional[int
         
     # BSD loopback captures use LINKTYPE_NULL (0) or LINKTYPE_LOOP (108).
     elif link_type in (0, 108):
-        if len(raw_frame) < 4:
+        if len(raw_frame) < 5:  # 4-byte family header plus at least the IP version byte
             return None, None
         # Family is usually 4 bytes. IPv4 is 2, IPv6 is 24/28 depending on OS
         family = struct.unpack('<I', raw_frame[0:4])[0]
@@ -283,7 +298,8 @@ def get_ip_header_offset(link_type: int, raw_frame: bytes) -> Tuple[Optional[int
         
     return None, None
 
-def parse_packet(packet_no: int, timestamp: float, link_type: int, raw_frame: bytes) -> Dict[str, Any]:
+def parse_packet(packet_no: int, timestamp: float, link_type: int, raw_frame: bytes,
+                 orig_len: Optional[int] = None) -> Dict[str, Any]:
     """
     Parses a raw network frame into a metadata record with exact fields:
     packet_no, timestamp, src_ip, dst_ip, src_port, dst_port, protocol, length, 
@@ -297,7 +313,9 @@ def parse_packet(packet_no: int, timestamp: float, link_type: int, raw_frame: by
         "src_port": None,
         "dst_port": None,
         "protocol": None,
-        "length": len(raw_frame),
+        # Wire length: a snaplen-truncated capture still counts the bytes sent.
+        "length": orig_len or len(raw_frame),
+        "captured_length": len(raw_frame),
         "tcp_udp_flags": None,
         "is_tls": False,
         "is_quic": False,
@@ -319,6 +337,7 @@ def parse_packet(packet_no: int, timestamp: float, link_type: int, raw_frame: by
         
     ip_proto = None
     trans_offset = None
+    ip_end = len(raw_frame)  # narrowed by the IP length field; excludes link padding
     
     # Parse IP Header
     if ethertype == 0x0800:  # IPv4
@@ -337,6 +356,10 @@ def parse_packet(packet_no: int, timestamp: float, link_type: int, raw_frame: by
             
         ip_proto = raw_frame[offset + 9]
         record["ip_ttl"] = raw_frame[offset + 8]   # TTL is byte 8 of IPv4 header
+        total_length = struct.unpack('!H', raw_frame[offset + 2 : offset + 4])[0]
+        if total_length >= ip_hdr_len:
+            ip_end = min(len(raw_frame), offset + total_length)
+        fragment_offset = struct.unpack('!H', raw_frame[offset + 6 : offset + 8])[0] & 0x1FFF
         
         # Extract IPs
         src_bytes = raw_frame[offset + 12 : offset + 16]
@@ -345,7 +368,11 @@ def parse_packet(packet_no: int, timestamp: float, link_type: int, raw_frame: by
         record["dst_ip"] = f"{dst_bytes[0]}.{dst_bytes[1]}.{dst_bytes[2]}.{dst_bytes[3]}"
         
         trans_offset = offset + ip_hdr_len
-        
+        if fragment_offset:
+            # Non-first fragment: bytes here are payload, not a transport header.
+            record["ip_fragment"] = True
+            return record
+
     elif ethertype == 0x86DD:  # IPv6
         if len(raw_frame) < offset + 40:
             return record
@@ -354,6 +381,9 @@ def parse_packet(packet_no: int, timestamp: float, link_type: int, raw_frame: by
             return record
             
         next_hdr = raw_frame[offset + 6]
+        payload_length = struct.unpack('!H', raw_frame[offset + 4 : offset + 6])[0]
+        if payload_length:  # 0 means a jumbogram; keep the captured length
+            ip_end = min(len(raw_frame), offset + 40 + payload_length)
         
         # Extract IPs using socket.inet_ntop for proper format
         try:
@@ -395,9 +425,10 @@ def parse_packet(packet_no: int, timestamp: float, link_type: int, raw_frame: by
         if len(raw_frame) < trans_offset + 20:
             return record
             
-        src_port, dst_port = struct.unpack('!HH', raw_frame[trans_offset : trans_offset + 4])
+        src_port, dst_port, tcp_seq = struct.unpack('!HHI', raw_frame[trans_offset : trans_offset + 8])
         record["src_port"] = src_port
         record["dst_port"] = dst_port
+        record["tcp_seq"] = tcp_seq
         
         window_size = struct.unpack('!H', raw_frame[trans_offset + 14 : trans_offset + 16])[0]
         record["tcp_window_size"] = window_size
@@ -418,7 +449,7 @@ def parse_packet(packet_no: int, timestamp: float, link_type: int, raw_frame: by
         # TCP Payload
         data_offset = (raw_frame[trans_offset + 12] >> 4) & 0x0F
         tcp_payload_offset = trans_offset + (data_offset * 4)
-        tcp_payload = raw_frame[tcp_payload_offset :]
+        tcp_payload = raw_frame[tcp_payload_offset : ip_end]
         
         record["_raw_tcp_payload"] = bytes(tcp_payload)
         
@@ -430,22 +461,20 @@ def parse_packet(packet_no: int, timestamp: float, link_type: int, raw_frame: by
                 # Standard TLS record content types (20-23) and SSL/TLS versions (3.x)
                 if rec_type in (20, 21, 22, 23) and version_major == 3:
                     record["is_tls"] = True
-                    if rec_type == 22:  # Handshake
+                    if rec_type == 22:  # Handshake; full parse happens per flow after reassembly
                         sni = parse_tls_client_hello_sni(tcp_payload)
                         if sni:
                             record["sni"] = sni
-                        
-                        # Strip the 5-byte TLS record header (type + ver + len)
-                        handshake_body = tcp_payload[5:]
-                        ch = parse_tls_client_hello(handshake_body)
-                        sh = parse_tls_server_hello(handshake_body)
-                        if ch:
-                            record["tls_client_hello"] = ch
-                        if sh:
-                            record["tls_server_hello"] = sh
-                            
-                elif rec_type in (69, 87) or tcp_payload[:2] in (b"ED", b"WA"):
-                    record["wa_header_seen"] = True
+        # Plain-HTTP request: the Host header names the service (WhatsApp tunnels chat
+        # as "POST /chat" to c.whatsapp.net on TCP/80 when other transports fail).
+        if tcp_payload[:4] in (b"GET ", b"POST", b"HEAD", b"PUT "):
+            for line in tcp_payload[:2048].split(b"\r\n\r\n", 1)[0].split(b"\r\n")[1:]:
+                if line[:5].lower() == b"host:":
+                    record["http_host"] = line[5:].strip().decode("ascii", "ignore").lower().split(":")[0] or None
+                    break
+        # WhatsApp Noise prologue hint on any port; the flow-level parser anchors it at stream start.
+        if tcp_payload[:2] == b"WA" or tcp_payload[:4] == b"ED\x00\x01":
+            record["wa_header_seen"] = True
                             
     elif ip_proto == 17:  # UDP
         record["protocol"] = "UDP"
@@ -456,7 +485,7 @@ def parse_packet(packet_no: int, timestamp: float, link_type: int, raw_frame: by
         record["src_port"] = src_port
         record["dst_port"] = dst_port
         
-        udp_payload = raw_frame[trans_offset + 8 :]
+        udp_payload = raw_frame[trans_offset + 8 : ip_end]
         
         # DNS detection & parsing on port 53
         if src_port == 53 or dst_port == 53:
@@ -474,27 +503,9 @@ def parse_packet(packet_no: int, timestamp: float, link_type: int, raw_frame: by
                     if len(udp_payload) >= 5:
                         quic_ver = struct.unpack('!I', udp_payload[1:5])[0]
                         record["quic_version"] = f"0x{quic_ver:08X}"
-                        if quic_ver == 1:
-                            try:
-                                is_client = (dst_port == 443)
-                                if is_client:
-                                    flow_key = (record["src_ip"], record["dst_ip"], src_port, dst_port)
-                                else:
-                                    flow_key = (record["dst_ip"], record["src_ip"], dst_port, src_port)
-                                    
-                                cleartext = decrypt_quic_initial(udp_payload, is_client=is_client, flow_key=flow_key)
-                                if cleartext:
-                                    tls_data = parse_crypto_frames(cleartext)
-                                    if tls_data and len(tls_data) >= 4:
-                                        rec_type = tls_data[0]
-                                        if rec_type == 1: # ClientHello
-                                            ch = parse_tls_client_hello(tls_data)
-                                            if ch: record["tls_client_hello"] = ch
-                                        elif rec_type == 2: # ServerHello
-                                            sh = parse_tls_server_hello(tls_data)
-                                            if sh: record["tls_server_hello"] = sh
-                            except Exception:
-                                pass
+                        if initial_version(udp_payload):
+                            # Decrypted per flow, where the client's Initial DCID is known.
+                            record["_quic_initial"] = bytes(udp_payload)
 
         # STUN binding request/response parsing:
         if len(udp_payload) >= 20:
@@ -502,6 +513,8 @@ def parse_packet(packet_no: int, timestamp: float, link_type: int, raw_frame: by
                 msg_type, msg_len, magic = struct.unpack('!HHI', udp_payload[0:8])
                 if magic == 0x2112A442:
                     record["is_stun_binding"] = True
+                    record["stun_type"] = msg_type
+                    record["stun_whatsapp"] = is_whatsapp_stun(msg_type, udp_payload[20:20 + msg_len])
                     
                     if msg_type == 0x0101: # Binding Response
                         idx = 20

@@ -7,7 +7,7 @@ import sqlite3
 import os
 import json
 import uuid
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 ANALYSIS_DB_PATH = os.path.join(BASE_DIR, 'whatsapp_analysis.db')
@@ -780,8 +780,7 @@ def insert_parties(batch_id: str, parties: List[Dict[str, Any]], upload_id: Opti
     conn.close()
 
 
-def get_packets(batch_id: Optional[str] = None, start_ts: Optional[float] = None, end_ts: Optional[float] = None, upload_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
-    conn = _connect()
+def _packet_scope(batch_id, start_ts, end_ts, upload_ids) -> Tuple[str, List[Any]]:
     where, params = ['1 = 1'], []
     if batch_id:
         where.append('batch_id = ?'); params.append(batch_id)
@@ -791,9 +790,23 @@ def get_packets(batch_id: Optional[str] = None, start_ts: Optional[float] = None
         placeholders = ','.join(['?'] * len(upload_ids))
         where.append(f'upload_id IN ({placeholders})')
         params.extend(upload_ids)
-    rows = conn.execute(f"SELECT * FROM whatsapp_packets WHERE {' AND '.join(where)} ORDER BY timestamp", params).fetchall()
+    return ' AND '.join(where), params
+
+
+def get_packets(batch_id: Optional[str] = None, start_ts: Optional[float] = None, end_ts: Optional[float] = None, upload_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    conn = _connect()
+    where, params = _packet_scope(batch_id, start_ts, end_ts, upload_ids)
+    rows = conn.execute(f"SELECT * FROM whatsapp_packets WHERE {where} ORDER BY timestamp", params).fetchall()
     conn.close()
     return [dict(r) for r in rows]
+
+
+def count_packets(start_ts: Optional[float] = None, end_ts: Optional[float] = None, upload_ids: Optional[List[str]] = None) -> int:
+    conn = _connect()
+    where, params = _packet_scope(None, start_ts, end_ts, upload_ids)
+    count = conn.execute(f"SELECT COUNT(*) FROM whatsapp_packets WHERE {where}", params).fetchone()[0]
+    conn.close()
+    return count
 
 
 def get_file_list(batch_id: Optional[str] = None, start_ts: Optional[float] = None, end_ts: Optional[float] = None, upload_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
@@ -1162,7 +1175,8 @@ def insert_crypto_flows(batch_id: str, upload_id: str, flows: List[Dict[str, Any
         conn.close()
         return
 
-    columns = list(flows[0].keys())
+    # Rows carry different optional keys; take the union so none are dropped.
+    columns = list(dict.fromkeys(key for flow in flows for key in flow))
     # Ensure mandatory fields
     for f in flows:
         f['batch_id'] = batch_id

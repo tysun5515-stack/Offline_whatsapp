@@ -37,7 +37,11 @@ py -3.12 -m venv .venv
 ```
 
 Open `http://127.0.0.1:5000`. Runtime operation is offline after dependencies
-are installed. The checked-in GeoLite2 and browser assets are used locally.
+are installed: reverse-DNS lookups, which would send investigated IPs to your
+DNS resolver, run only if `WA_ALLOW_NETWORK_LOOKUPS=1` is set. The app accepts
+requests only for `localhost`, `127.0.0.1` and `::1`; set `WA_ALLOWED_HOSTS` to
+allow other host names. Evidence deletions are recorded in an append-only
+ledger (`GET /api/evidence/deletions`). The checked-in GeoLite2 and browser assets are used locally.
 TShark is optional and is discovered from `PATH` or a standard Wireshark
 installation.
 
@@ -55,11 +59,22 @@ The archive contains Python and Wireshark installers, fully pinned hashed
 locks, and a local wheelhouse for both isolated applications. See
 [Pure offline Windows bundle](docs/OFFLINE_BUNDLE.md).
 
-The command-line pipeline remains available:
+The command-line analyzer writes its results to a folder:
 
 ```powershell
 .venv\Scripts\python -m src.main capture.pcap --output-dir results
 ```
+
+After `pip install -e .` the same command is available as `wa-pcap`. The
+output folder holds three files:
+- `summary.json`: the capture's SHA-256, packet and flow counts, and bytes per
+  label and confidence;
+- `flows.csv`: one row per flow, with its endpoints, label, confidence and the
+  evidence it rests on;
+- `crypto.csv`: the TLS, QUIC and Noise handshake findings, including the
+  post-quantum state.
+
+Add `--all-traffic` to keep flows that are not WhatsApp as well.
 
 Frontend CSS is precompiled and checked in. Rebuild it only after changing UI
 classes:
@@ -106,3 +121,21 @@ the reviewed source, build the source plus its verified dependency wheelhouse:
 ```powershell
 .\scripts\build_submission.ps1
 ```
+
+## Lawful and ethical use
+
+Network captures contain personal data about everyone whose traffic they
+hold. Analyse only captures you are legally allowed to process: traffic from
+your own devices, captures taken with the consent of everyone in them, or
+evidence you are authorised to examine. Do not publish real captures or the
+IP addresses of call peers. The tool reports technical evidence. It does not
+identify people, and a location from GeoIP is where an IP address is
+allocated, not where a person is.
+
+## License and citation
+
+The project's own code is licensed under Apache-2.0 (see `LICENSE` at the
+repository root). The bundled Python and Wireshark installers, wheels,
+fonts and GeoLite2 databases keep their own licenses; they are listed in
+`THIRD_PARTY_NOTICES.md`. To cite the software, use `CITATION.cff`.
+

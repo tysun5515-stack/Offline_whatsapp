@@ -83,12 +83,13 @@
 </div>
 <!-- Reset All Data -->
 <button id="btn-reset-all"
-  onclick="if(confirm('⚠️ RESET ALL DATA?\n\nThis will permanently delete all uploaded PCAP files and analysis data from the database. This cannot be undone.\n\nProceed?')) {
-    fetch('/api/reset/all', {method:'POST'})
+  onclick="const typed = prompt('⚠️ RESET ALL DATA?\n\nThis permanently deletes every uploaded capture and all analysis data. It cannot be undone. Each deletion is recorded in the evidence deletion ledger.\n\nType RESET ALL EVIDENCE to confirm:');
+  if (typed === 'RESET ALL EVIDENCE') {
+    fetch('/api/reset/all', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({confirm: typed})})
       .then(r => r.json())
-      .then(d => { alert('✅ Reset complete. Files deleted: ' + d.files_deleted + ', Batches cleared: ' + d.batches_cleared); window.location.href='/dashboard'; })
+      .then(d => { if (d.error) { alert('Error: ' + d.error); return; } alert('✅ Reset complete. Files deleted: ' + d.files_deleted + ', Batches cleared: ' + d.batches_cleared); window.location.href='/dashboard'; })
       .catch(e => alert('Error: ' + e));
-  }"
+  } else if (typed !== null) { alert('Reset cancelled: the text did not match.'); }"
   class="mt-3 w-full text-xs font-medium text-red-600 border border-red-200 rounded-md py-1.5 px-3 hover:bg-red-50 flex items-center justify-center gap-1.5 transition-colors">
   <i class="fa-solid fa-trash-can text-red-400"></i> Reset All Data
 </button>

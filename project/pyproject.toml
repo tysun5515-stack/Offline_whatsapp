@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "whatsapp-offline-analyzer"
+version = "0.2.0"
+description = "Offline, evidence-backed analysis of WhatsApp traffic and handshake cryptography in PCAP/PCAPNG captures"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+authors = [{ name = "Shubhamm5515" }]
+dynamic = ["dependencies"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+wa-pcap = "src.main:main"
+
+[project.urls]
+Repository = "https://github.com/tysun5515-stack/Offline_whatsapp"
+
+[tool.setuptools.dynamic]
+dependencies = { file = ["requirements.txt"] }
+
+# shortcut: the package is named `src` and reads ../resources at run time, so
+# only editable installs (`pip install -e .`) work; rename the package before
+# publishing wheels to PyPI.
+[tool.setuptools.packages.find]
+include = ["src*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

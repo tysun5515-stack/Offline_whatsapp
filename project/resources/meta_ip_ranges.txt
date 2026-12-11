@@ -3,6 +3,8 @@
 57.144.0.0/14
 154.208.0.0/16
 157.240.0.0/16
+# AS32934 per GeoLite2-ASN; seen serving WhatsApp media CDN and STUN (2026-08 captures)
+163.70.128.0/17
 31.13.24.0/21
 31.13.64.0/18
 31.13.96.0/19

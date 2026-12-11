@@ -41,8 +41,13 @@ RDNS_TIMEOUT = 2.0
 
 
 def _offline_mode() -> bool:
-    """Return whether runtime network lookups are disabled by the launcher."""
-    return os.environ.get("WA_OFFLINE", "").strip().lower() in {"1", "true", "yes", "on"}
+    """Network lookups are opt-in: reverse DNS sends each investigated IP to the
+    system resolver. Set WA_ALLOW_NETWORK_LOOKUPS=1 to enable it; WA_OFFLINE=1
+    always wins."""
+    truthy = {"1", "true", "yes", "on"}
+    if os.environ.get("WA_OFFLINE", "").strip().lower() in truthy:
+        return True
+    return os.environ.get("WA_ALLOW_NETWORK_LOOKUPS", "").strip().lower() not in truthy
 
 def _get_db_conn() -> sqlite3.Connection:
     """Connect to the geo cache database, ensuring the geo_cache table exists."""

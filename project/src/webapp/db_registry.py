@@ -1,4 +1,5 @@
 """DB-1: immutable raw-capture registry and derived-filter evidence metadata."""
+import getpass
 import hashlib
 import os
 import shutil
@@ -41,6 +42,17 @@ def init_registry_db() -> None:
         _add_column(conn, col)
     conn.execute('CREATE INDEX IF NOT EXISTS idx_uploads_batch_capture ON pcap_uploads(batch_id, capture_start_ts)')
     conn.execute('CREATE TABLE IF NOT EXISTS registry_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+    # Append-only record of every evidence deletion (chain of custody).
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS evidence_deletion_ledger (
+            entry_id INTEGER PRIMARY KEY AUTOINCREMENT, deleted_at TEXT NOT NULL, actor TEXT,
+            action TEXT NOT NULL, upload_id TEXT, batch_id TEXT, filename TEXT, copy TEXT NOT NULL,
+            sha256 TEXT, size_bytes INTEGER, path TEXT, reason TEXT);
+        CREATE TRIGGER IF NOT EXISTS evidence_ledger_no_update BEFORE UPDATE ON evidence_deletion_ledger
+            BEGIN SELECT RAISE(ABORT, 'evidence_deletion_ledger is append-only'); END;
+        CREATE TRIGGER IF NOT EXISTS evidence_ledger_no_delete BEFORE DELETE ON evidence_deletion_ledger
+            BEGIN SELECT RAISE(ABORT, 'evidence_deletion_ledger is append-only'); END;
+    """)
     conn.execute("UPDATE pcap_uploads SET filtered_status='filtered_output_created' WHERE filtered_status='created' AND filtered_path IS NOT NULL")
     conn.execute("UPDATE pcap_uploads SET filtered_status='no_whatsapp_match' WHERE filtered_status='no_matches'")
     conn.execute("UPDATE pcap_uploads SET filtered_status='bypass_no_output' WHERE filtered_status='bypass_not_created'")
@@ -183,9 +195,44 @@ def remove_filtered_evidence(upload: Dict[str, Any], status: str = 'not_created'
     update_filtered_evidence(upload['upload_id'], status=status)
 
 
-def delete_upload(upload_id: str) -> None:
+_COPY_FIELDS = {'raw': ('stored_path', 'sha256_hash', 'size_bytes'),
+                'filtered': ('filtered_path', 'filtered_sha256', 'filtered_size_bytes')}
+
+
+def record_deletion(upload: Dict[str, Any], action: str, copies=('raw', 'filtered'),
+                    reason: Optional[str] = None) -> None:
+    """Ledger each existing copy BEFORE it is removed: a crash mid-delete then
+    leaves an over-reported deletion, never an unrecorded one."""
+    try:
+        actor = getpass.getuser()
+    except Exception:
+        actor = None
+    rows = []
+    for copy in copies:
+        path_field, hash_field, size_field = _COPY_FIELDS[copy]
+        if not upload.get(path_field):
+            continue
+        rows.append((datetime.now(timezone.utc).isoformat(), actor, action, upload.get('upload_id'),
+                     upload.get('batch_id'), upload.get('filename'), copy,
+                     upload.get(hash_field), upload.get(size_field), upload.get(path_field), reason))
+    if rows:
+        conn = _connect()
+        conn.executemany("""INSERT INTO evidence_deletion_ledger (deleted_at, actor, action, upload_id, batch_id,
+            filename, copy, sha256, size_bytes, path, reason) VALUES (?,?,?,?,?,?,?,?,?,?,?)""", rows)
+        conn.commit(); conn.close()
+
+
+def list_deletion_ledger() -> List[Dict[str, Any]]:
+    conn = _connect()
+    rows = conn.execute('SELECT * FROM evidence_deletion_ledger ORDER BY entry_id').fetchall()
+    conn.close()
+    return [dict(row) for row in rows]
+
+
+def delete_upload(upload_id: str, reason: Optional[str] = None, action: str = 'delete_upload') -> None:
     upload = get_upload(upload_id)
     if not upload: return
+    record_deletion(upload, action, reason=reason)
     for path in (upload.get('stored_path'), upload.get('filtered_path')):
         if path and os.path.isfile(path): os.remove(path)
     conn = _connect(); conn.execute('DELETE FROM pcap_uploads WHERE upload_id = ?', (upload_id,)); conn.commit(); conn.close()
@@ -193,8 +240,8 @@ def delete_upload(upload_id: str) -> None:
         if path and os.path.isdir(path) and not os.listdir(path): os.rmdir(path)
 
 
-def delete_batch(batch_id: str) -> None:
-    for upload in get_batch(batch_id): delete_upload(upload['upload_id'])
+def delete_batch(batch_id: str, reason: Optional[str] = None) -> None:
+    for upload in get_batch(batch_id): delete_upload(upload['upload_id'], reason, action='delete_batch')
 
 
 def clear_existing_evidence_once(raw_root: str, filtered_root: str, legacy_upload_root: str) -> bool:
@@ -233,15 +280,16 @@ def set_filter_state(upload_id: str, state: str) -> None:
     conn.commit(); conn.close()
 
 
-def delete_evidence_copy(upload_id: str, mode: str) -> bool:
+def delete_evidence_copy(upload_id: str, mode: str, reason: Optional[str] = None) -> bool:
     """Delete the requested evidence copy. Caller removes derived analysis indexes."""
     upload = get_upload(upload_id)
     if not upload:
         return False
     if mode == 'complete':
-        delete_upload(upload_id)
+        delete_upload(upload_id, reason, action='delete_complete')
         return True
     if mode == 'raw_only':
+        record_deletion(upload, 'delete_raw_only', copies=('raw',), reason=reason)
         path = upload.get('stored_path')
         if path and os.path.isfile(path): os.remove(path)
         conn = _connect()
@@ -249,6 +297,7 @@ def delete_evidence_copy(upload_id: str, mode: str) -> bool:
         conn.commit(); conn.close()
         return True
     if mode == 'filtered_only':
+        record_deletion(upload, 'delete_filtered_only', copies=('filtered',), reason=reason)
         remove_filtered_evidence(upload, status='not_run')
         return True
     raise ValueError('Unsupported delete mode')

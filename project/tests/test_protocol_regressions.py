@@ -35,7 +35,7 @@ class FilterEvidenceTests(unittest.TestCase):
         self.assertEqual(check_cidr_matching("57.144.153.54"),
                          ("high", ["cidr_strong"]))
         self.assertEqual(check_port_matching(3478, "UDP"),
-                         ("medium", ["port_stun"], "call_signaling"))
+                         ("low", ["port_stun"], "call_signaling"))
 
 
 if __name__ == "__main__":

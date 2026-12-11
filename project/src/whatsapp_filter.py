@@ -87,13 +87,15 @@ OS_MEDIA_TIMEOUT_SECONDS = {
 #   mmi*/mms*.whatsapp.net → 'media_transfer'  (photos, voice notes, docs;
 #       cannot be distinguished by size alone — unified label prevents the
 #       old 500 KB audio/photo split from misclassifying HD photos as audio)
-#   c/d/e*.whatsapp.net  → 'chat_control' (FunXMPP/XMPP control plane)
+#   c/d/e/g*.whatsapp.net → 'chat_control' (chat channel; also carries call setup)
+#   mmg, media-*.cdn, scontent → 'media_transfer' (seen on real media transfers, 2026-08)
+#   graph/api/v              → 'api' (service requests, not user activity)
 _SNI_PATTERNS: List[Tuple[re.Pattern, str]] = [
     (re.compile(r'^mmv\d+.*\.whatsapp\.net$'),    'video'),
-    (re.compile(r'^mm[is]\d+.*\.whatsapp\.net$'), 'media_transfer'),
-    (re.compile(r'^[cde]\d+\.whatsapp\.net$'),    'chat_control'),
-    (re.compile(r'^media.*\.whatsapp\.net$'),      'media_generic'),
-    (re.compile(r'^graph\.whatsapp\.com$'),        'graph_api'),
+    (re.compile(r'^(mm[gis]\d*|media[-.].*|scontent.*)\.whatsapp\.net$'), 'media_transfer'),
+    (re.compile(r'^[cdeg]\d*\.whatsapp\.net$'),   'chat_control'),
+    (re.compile(r'^(graph|api|v)\.whatsapp\.(com|net)$'), 'api'),
+    (re.compile(r'^(www\.)?whatsapp\.com$'),       'api'),
     (re.compile(r'^.*\.whatsapp\.net$'),           'whatsapp_generic'),
     (re.compile(r'^.*\.whatsapp\.com$'),           'whatsapp_generic'),
 ]
@@ -249,6 +251,10 @@ def check_port_matching(
 ) -> Tuple[str, List[str], Optional[str]]:
     """Return protocol-aware confidence from the normalized server port only.
 
+    A port is never enough on its own: TCP 5228 is Google FCM, 5223 is Apple
+    APNs and 5222 is any XMPP client, and UDP 3478 is STUN for every VoIP app.
+    So port evidence is at most "low" and only corroborates a Meta CIDR match.
+
     Port activity labels:
       'dns_resolution'   — Port 53; infrastructure only.
       'xmpp_multiplex'   — TCP 5222/5223/5228/4244/5242; FunXMPP stream
@@ -266,9 +272,9 @@ def check_port_matching(
         # These chat ports carry multiplexed traffic.
         # TCP 5222 carries FunXMPP which multiplexes text chat, call
         # setup offers, STUN candidates, and presence — not text-only.
-        return "high", ["port_chat"], "xmpp_multiplex"
+        return "low", ["port_chat"], "xmpp_multiplex"
     if server_port in WHATSAPP_STUN_PORTS:
-        return "medium", ["port_stun"], "call_signaling"
+        return "low", ["port_stun"], "call_signaling"
     if server_port in WHATSAPP_MEDIA_PORTS:
         if protocol == "TCP":
             return "low", ["port_https"], "media_or_https"
@@ -307,14 +313,16 @@ def resolve_final_label(
     # 1. DNS resolution is never user media activity
     if port_activity == "dns_resolution":
         return "dns"
+    if media_guess == "api":  # hostname-confirmed service request, on any transport
+        return "api"
 
     # 2. Multiplexed FunXMPP transport on known TCP ports.
     # FunXMPP is a multiplexed channel: text chat + call signaling.
     # Cannot collapse to 'message' without payload inspection.
     if port_activity == "xmpp_multiplex":
-        if sni_sub_activity == "chat_control":
-            return "message"    # SNI explicitly confirms text CDN
-        return "call_signaling" # conservative: could be call setup
+        # The chat port carries the chat channel (messages, presence and call
+        # setup alike); give it the same label as a Noise or HTTP chat channel.
+        return "xmpp_multiplex"
 
     # QUIC CDN / TURN-relay on UDP/443 — must be handled BEFORE the generic
     # UDP override below, which would downgrade a correct "photo" label to
@@ -461,6 +469,28 @@ def is_whatsapp_anchored(
     return False
 
 
+def _window_bitrates(packets: List[Dict[str, Any]], start: float, end: float) -> List[float]:
+    """kbps in each [t, t + window) for t = start, start + step, ... while the window fits.
+
+    Two pointers over time-sorted packets: O(n), not O(n * windows).
+    """
+    timed = sorted(((p['timestamp'], p.get('length') or 0) for p in packets if p.get('timestamp') is not None),
+                   key=lambda item: item[0])
+    bitrates: List[float] = []
+    lo = hi = window_bytes = 0
+    t = start
+    while t + _WINDOW_SECONDS <= end:
+        while hi < len(timed) and timed[hi][0] < t + _WINDOW_SECONDS:
+            window_bytes += timed[hi][1]
+            hi += 1
+        while lo < hi and timed[lo][0] < t:
+            window_bytes -= timed[lo][1]
+            lo += 1
+        bitrates.append((window_bytes * 8) / (_WINDOW_SECONDS * 1000))
+        t += _WINDOW_SLIDE_STEP
+    return bitrates
+
+
 def detect_voip_by_bitrate(packets: List[Dict[str, Any]]) -> Optional[str]:
     """
     Analyze UDP packets over 5-second sliding windows.
@@ -514,16 +544,7 @@ def detect_voip_by_bitrate(packets: List[Dict[str, Any]]) -> Optional[str]:
             return "call_signaling"
         return None  # Ambiguous short flow
 
-    window_bitrates: List[float] = []
-    t = start
-    while t + _WINDOW_SECONDS <= end:
-        window_packets = [
-            p for p in packets
-            if p.get('timestamp') is not None and t <= p['timestamp'] < t + _WINDOW_SECONDS
-        ]
-        window_bytes = sum(p.get('length', 0) for p in window_packets)
-        window_bitrates.append((window_bytes * 8) / (_WINDOW_SECONDS * 1000))
-        t += _WINDOW_SLIDE_STEP
+    window_bitrates = _window_bitrates(packets, start, end)
 
     if not window_bitrates:
         return None
@@ -601,23 +622,13 @@ def guess_media_type(
         return 'video'
 
     if sni_sub_activity == 'media_transfer':
-        # mmi*/mms* CDN hosts carry photos, voice notes, and documents.
-        # Cannot be split by size alone — use burst shape as discriminator.
-        # Voice notes (Opus ~32 kbps): uniform low-rate stream, small total.
-        # Photos / PDFs: burst-heavy, potentially very large.
-        bursts_with_duration = extract_bursts_with_duration(packets)
-        if bursts_with_duration:
-            burst_intensity = max(
-                sum(p.get('length', 0) for p in b) / span
-                for b, span in bursts_with_duration
-            )
-            # High burst intensity = large file sent fast = photo or document
-            if burst_intensity > 30_000:
-                return 'photo'
-        # Low burst + small total → likely voice note/audio attachment.
-        # 200 KB threshold: 30-second Opus voice note ≈ 120 KB at 32 kbps.
-        # Validated range for audio: < 200 KB. Larger = ambiguous → photo.
-        return 'audio' if total_bytes < 200_000 else 'photo'
+        # Media CDN hosts carry photos, videos, voice notes and documents alike.
+        # The old burst/size split called a 9.8 MB real download a "photo";
+        # with no validated way to tell them apart, keep the honest label.
+        return 'media_transfer'
+
+    if sni_sub_activity == 'api':
+        return 'api'
 
     if sni_sub_activity == 'chat_control':
         # c/d/e*.whatsapp.net is an SNI-confirmed text CDN.
@@ -642,6 +653,10 @@ def guess_media_type(
             # Priority 1: SNI is the strongest signal — trust it directly.
             if sni_sub_activity in ("video", "media_transfer", "media_generic"):
                 return sni_sub_activity
+            # A named WhatsApp host over QUIC is a service request: in real
+            # captures (2026-08) call media never carried a TLS server name.
+            if sni_sub_activity == "whatsapp_generic":
+                return "api"
             
             # Priority 2: Directionality — uploads are >70% outbound bytes.
             # Use explicit client_ip; do NOT infer from packet order.

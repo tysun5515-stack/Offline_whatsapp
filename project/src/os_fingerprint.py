@@ -80,16 +80,18 @@ def detect_os_hint(packet_records: List[Dict[str, Any]]) -> Tuple[str, str]:
     # WhatsApp Web exclusively uses 443, mobile heavily uses 5222 for auth/signaling
     ports = set(p['src_port'] for p in packet_records if p.get('src_port')) | set(p['dst_port'] for p in packet_records if p.get('dst_port'))
     has_443 = 443 in ports
-    has_5222 = 5222 in ports
+    # The native app also runs its Noise chat channel on 443 (seen 2026-08), so
+    # "443 without 5222" alone is not WhatsApp Web; the raw prologue rules Web out.
+    native_app = 5222 in ports or any(p.get('wa_header_seen') for p in packet_records)
     
     # Tally
     if windows_votes >= 2:
-        return ('whatsapp_web', 'high') if (has_443 and not has_5222) else ('windows', 'high')
+        return ('whatsapp_web', 'high') if (has_443 and not native_app) else ('windows', 'high')
     elif windows_votes == 1 and unix_votes == 0:
-        return ('whatsapp_web', 'medium') if (has_443 and not has_5222) else ('windows', 'medium')
+        return ('whatsapp_web', 'medium') if (has_443 and not native_app) else ('windows', 'medium')
     
     if unix_votes >= 1:
-        if has_443 and not has_5222 and not ios_gap and not android_gap:
+        if has_443 and not native_app and not ios_gap and not android_gap:
             return ('whatsapp_web', 'medium') # Could be Mac WhatsApp Web
         if ios_gap and not android_gap:
             return ('ios', 'medium' if unix_votes == 1 else 'high')

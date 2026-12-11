@@ -5,6 +5,8 @@
 Flask==3.0.3
 Werkzeug==3.1.8
 Jinja2==3.1.6
+# Production WSGI server (Flask's built-in server is for development only)
+waitress==3.0.2
 
 # Packet cryptography and local GeoLite lookup
 cryptography==50.0.2

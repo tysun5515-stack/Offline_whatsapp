@@ -26,6 +26,9 @@ ENV/
 # Captures & Evidence storage
 *.pcap
 *.pcapng
+# Synthetic test captures only; real evidence stays out of git.
+!tests/fixtures/*.pcap
+!tests/fixtures/*.pcapng
 uploads/
 RAW_PCAP/
 Filtered_PCAP/

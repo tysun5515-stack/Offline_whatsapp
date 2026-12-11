@@ -15,6 +15,8 @@ from .graph import HarnessEngine
 def create_app(settings: Optional[Settings] = None) -> Flask:
     settings = settings or Settings.from_env()
     app = Flask(__name__, template_folder="templates", static_folder="static")
+    from src.webapp.request_guard import install_request_guard  # same DNS-rebinding/CSRF guard as the main app
+    install_request_guard(app)
     engine = HarnessEngine(settings)
     app.config["HARNESS_ENGINE"] = engine
     app.config["MAX_CONTENT_LENGTH"] = 64 * 1024

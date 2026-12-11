@@ -23,7 +23,7 @@ from src.webapp.db_analysis import (
     get_file_packet_metrics, get_crypto_flows_by_upload_ids
 )
 from src.webapp.forensic_evidence import build_evidence_trail
-from src.capture_evidence import capture_metadata
+from src.capture_evidence import capture_metadata, detect_upload_format
 from src.geo_plot import generate_map_html
 from src.geo_enrichment import enrich_parties
 
@@ -147,6 +147,9 @@ _MEDIA_LABEL_MAP: dict = {
     'message'               : 'Text Message',
     'dns'                   : 'DNS Resolution',
     'xmpp_multiplex'        : 'Chat & Call Signaling Channel (FunXMPP)',
+    'api'                   : 'WhatsApp Service / API Request',
+    'media_upload'          : 'Media Upload',
+    'media_download'        : 'Media Download',
     'unclassified'          : 'Unclassified',
     # Port activity tokens
     'media_or_https'        : 'WhatsApp HTTPS / TLS Channel (Port 443)',
@@ -175,8 +178,14 @@ def _media_display(raw_label: str) -> str:
     return _MEDIA_LABEL_MAP.get(raw_label, raw_label.replace('_', ' ').title())
 
 
+RESET_CONFIRMATION = 'RESET ALL EVIDENCE'
+UNSUPPORTED_UPLOAD = 'Unsupported file: not a PCAP, PCAPNG, CSV or JSON capture.'
+
+
 def create_app():
     app = Flask(__name__)
+    from src.webapp.request_guard import install_request_guard
+    install_request_guard(app)
     # This switch affects only the Interface 1 browser workflow.  Keeping the
     # legacy uploader intact makes an operational rollback a config change.
     app.config['LARGE_BATCH_UPLOAD_ENABLED'] = os.environ.get(
@@ -208,17 +217,12 @@ def create_app():
     os.makedirs(RAW_PCAP_FOLDER, exist_ok=True)
     os.makedirs(FILTERED_PCAP_FOLDER, exist_ok=True)
     flatten_evidence_storage_once(RAW_PCAP_FOLDER, FILTERED_PCAP_FOLDER)
+    from src.webapp.job_queue import recover_interrupted_jobs
+    recover_interrupted_jobs()
     app.config['RAW_PCAP_FOLDER'] = RAW_PCAP_FOLDER
     app.config['FILTERED_PCAP_FOLDER'] = FILTERED_PCAP_FOLDER
     # Allow large uploads for batch PCAPs
     app.config['MAX_CONTENT_LENGTH'] = 5 * 1024 * 1024 * 1024 # 5GB
-
-    def _format_for_name(filename):
-        ext = os.path.splitext(filename)[1].lower()
-        if ext == '.json': return 'json'
-        if ext == '.csv': return 'csv'
-        if ext == '.pcapng': return 'pcapng'
-        return 'pcap'
 
     def _raw_path(upload_id, filename):
         evidence_dir = os.path.join(app.config['RAW_PCAP_FOLDER'], upload_id)
@@ -842,7 +846,10 @@ def create_app():
         filename = secure_filename(file.filename) or 'capture.pcap'
         filename, filepath = _raw_path(upload_id, filename)
         file.save(filepath)
-        file_format = _format_for_name(filename)
+        file_format = detect_upload_format(filepath, filename)
+        if file_format is None:
+            os.remove(filepath)
+            return redirect(url_for('uploads', error=UNSUPPORTED_UPLOAD))
         try:
             metadata = capture_metadata(filepath, file_format)
             metadata['capture_vantage'] = request.form.get('capture_vantage') or None
@@ -876,23 +883,11 @@ def create_app():
             upload_id = str(uuid.uuid4())
             target_filename, filepath = _raw_path(upload_id, filename)
             file.save(filepath)
-            
-            ext_lower = os.path.splitext(target_filename)[1].lower()
-            if ext_lower in ['.wav', '.wave', '.mp3', '.mp4', '.avi', '.jpg', '.jpeg', '.png', '.webp', '.exe']:
-                if os.path.exists(filepath):
-                    os.remove(filepath)
+            file_format = detect_upload_format(filepath, target_filename)
+            if file_format is None:
+                os.remove(filepath)
+                receipts.append({'filename': target_filename, 'error': UNSUPPORTED_UPLOAD})
                 continue
-
-            try:
-                with open(filepath, 'rb') as f_magic:
-                    magic4 = f_magic.read(4)
-                if magic4.startswith(b'RIFF'):
-                    os.remove(filepath)
-                    continue
-            except Exception:
-                pass
-
-            file_format = _format_for_name(target_filename)
             try:
                 metadata = capture_metadata(filepath, file_format)
                 metadata['capture_vantage'] = request.form.get('capture_vantage') or None
@@ -948,18 +943,26 @@ def create_app():
             return jsonify({'error': 'Job not found'}), 404
         return jsonify(status)
 
+    @app.route('/api/jobs/<job_id>/resume', methods=['POST'])
+    def api_resume_job(job_id):
+        from src.webapp.job_queue import resume_job
+        if not resume_job(job_id):
+            return jsonify({'error': 'Only an interrupted processing job can be resumed.'}), 409
+        return jsonify({'job_id': job_id, 'status': 'queued'})
+
     @app.route('/api/analyze', methods=['POST'])
     def api_analyze_scope():
         start_ts, end_ts, error, uploads, default_scope = _filtered_scope()
         if error or not uploads:
             return jsonify({'error': error or 'No evidence matches this capture range.'}), 400
         upload_ids = [u['upload_id'] for u in uploads]
-        packets = get_packets(None, start_ts, end_ts, upload_ids=upload_ids)
+        from src.webapp.db_analysis import count_packets
+        packet_count = count_packets(start_ts, end_ts, upload_ids=upload_ids)
         parties = get_parties_scope(upload_ids, start_ts, end_ts)
         sessions = get_sessions_scope(upload_ids, start_ts, end_ts)
         return jsonify({'status': 'analyzed', 'scope': {'start_ts': start_ts, 'end_ts': end_ts,
                         'file_count': len(uploads), 'default_scope': default_scope},
-                        'packet_count': len(packets), 'party_count': len(parties), 'session_count': len(sessions)})
+                        'packet_count': packet_count, 'party_count': len(parties), 'session_count': len(sessions)})
 
     @app.route('/api/analyze/<batch_id>', methods=['POST'])
     def api_analyze(batch_id):
@@ -1008,7 +1011,7 @@ def create_app():
     @app.route('/api/crypto/analyze', methods=['POST'])
     def api_crypto_backfill():
         from src.webapp.crypto_service import analyze, enabled
-        from src.webapp.job_queue import _executor, _write_job
+        from src.webapp.job_queue import _executor, _owned_jobs, _write_job
         import uuid
         if not enabled():
             return jsonify(error='Crypto analysis disabled'), 409
@@ -1018,6 +1021,7 @@ def create_app():
         job_id = str(uuid.uuid4())
         state = dict(job_id=job_id, status='queued', errors=[], processed_files=0, total_files=len(uploads), progress_pct=0)
         _write_job(job_id, state)
+        _owned_jobs.add(job_id)
         def worker():
             state['status'] = 'running'
             _write_job(job_id, state)
@@ -1066,20 +1070,36 @@ def create_app():
         clear_batch_analysis(batch_id)
         for upload_id in upload_ids:
             mark_upload_deleted(upload_id)
-        delete_batch(batch_id)
+        delete_batch(batch_id, reason=_deletion_reason())
         return jsonify({'status': 'deleted'})
+
+    def _deletion_reason():
+        payload = request.get_json(silent=True)
+        reason = (payload.get('reason') if isinstance(payload, dict) else None) or request.args.get('reason')
+        return str(reason)[:500] if reason else None
+
+    @app.route('/api/evidence/deletions', methods=['GET'])
+    def api_deletion_ledger():
+        from src.webapp.db_registry import list_deletion_ledger
+        return jsonify({'entries': list_deletion_ledger()})
 
     @app.route('/api/reset/all', methods=['POST'])
     def api_reset_all():
         """Wipe ALL pcap uploads, analysis data and uploaded files from disk.
-        Preserves geo_cache (IP lookup data) and DB schemas.
+        Preserves geo_cache (IP lookup data), DB schemas and the deletion ledger.
         """
-        from src.webapp.db_registry import list_uploads, delete_upload
+        from src.webapp.db_registry import list_uploads, record_deletion
         from src.webapp.db_analysis import _connect as _analysis_connect
         from src.analysis_readiness import mark_upload_deleted
 
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict) or payload.get('confirm') != RESET_CONFIRMATION:
+            return jsonify({'error': f'Send {{"confirm": "{RESET_CONFIRMATION}"}} to reset all evidence.'}), 400
+
         # 1. Delete every pcap file from disk and clear registry
         all_uploads = list_uploads()
+        for upload in all_uploads:
+            record_deletion(upload, 'reset_all', reason=_deletion_reason())
         for upload in all_uploads:
             mark_upload_deleted(upload['upload_id'])
         deleted_files = 0
@@ -1137,7 +1157,7 @@ def create_app():
         from src.analysis_readiness import mark_upload_deleted
         clear_upload_packets(upload_id)
         mark_upload_deleted(upload_id)
-        delete_upload(upload_id)
+        delete_upload(upload_id, reason=_deletion_reason())
         return jsonify({'status': 'deleted'})
 
     @app.route('/api/evidence/raw', methods=['GET'])
@@ -1154,7 +1174,7 @@ def create_app():
         if mode not in ('complete', 'raw_only', 'filtered_only'):
             return jsonify({'error': 'Invalid deletion mode'}), 400
         try:
-            if not delete_evidence_copy(upload_id, mode):
+            if not delete_evidence_copy(upload_id, mode, reason=_deletion_reason()):
                 return jsonify({'error': 'Evidence not found'}), 404
             from src.analysis_readiness import mark_upload_deleted, record_evidence_unavailable
             if mode == 'complete':
@@ -1173,7 +1193,7 @@ def create_app():
             return jsonify({'error': 'Select one or more files and a valid deletion mode.'}), 400
         deleted = []
         for upload_id in ids:
-            if delete_evidence_copy(str(upload_id), mode):
+            if delete_evidence_copy(str(upload_id), mode, reason=_deletion_reason()):
                 from src.analysis_readiness import mark_upload_deleted, record_evidence_unavailable
                 if mode == 'complete':
                     clear_upload_packets(str(upload_id)); mark_upload_deleted(str(upload_id))
@@ -1329,5 +1349,8 @@ def create_app():
     return app
 
 if __name__ == '__main__':
+    from waitress import serve
     app = create_app()
-    app.run(host='127.0.0.1', port=5000, debug=False)
+    # Waitress caps request bodies at 1 GiB by default; match the upload limit.
+    serve(app, host='127.0.0.1', port=5000, threads=8,
+          max_request_body_size=app.config['MAX_CONTENT_LENGTH'])

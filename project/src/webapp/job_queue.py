@@ -5,6 +5,7 @@ Uses a file-based job store to track progress without requiring external infrast
 
 import os
 import json
+import re
 import uuid
 import threading
 import logging
@@ -18,13 +19,25 @@ os.makedirs(JOBS_DIR, exist_ok=True)
 # Single global process pool for offline async jobs
 _executor = ThreadPoolExecutor(max_workers=2)
 _jobs_lock = threading.Lock()
+# Jobs submitted by this process; any other job file left queued/running is orphaned.
+_owned_jobs: set = set()
+_resume_lock = threading.Lock()
+
+_JOB_ID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+
 
 def _job_path(job_id: str) -> str:
+    # Job IDs come from URLs; only app-issued UUIDs may become file names.
+    if not isinstance(job_id, str) or not _JOB_ID.match(job_id):
+        raise ValueError('Invalid job id')
     return os.path.join(JOBS_DIR, f"{job_id}.json")
 
 def _read_job(job_id: str) -> Optional[Dict[str, Any]]:
     import time
-    path = _job_path(job_id)
+    try:
+        path = _job_path(job_id)
+    except ValueError:
+        return None
     for _ in range(5):
         if not os.path.exists(path):
             return None
@@ -68,11 +81,45 @@ def enqueue_filter_job(upload_ids: List[str], skip_filter: bool = False) -> str:
         }
     }
     _write_job(job_id, job_data)
-    
-    # Submit the job to the background thread pool
-    _executor.submit(_process_filter_job, job_id, upload_ids, skip_filter)
-    
+    _submit(job_id, upload_ids, skip_filter)
     return job_id
+
+
+def _submit(job_id: str, upload_ids: List[str], skip_filter: bool) -> None:
+    _owned_jobs.add(job_id)
+    _executor.submit(_process_filter_job, job_id, upload_ids, skip_filter)
+
+
+def recover_interrupted_jobs() -> int:
+    """Mark jobs a previous process left queued/running as interrupted. Returns the count."""
+    count = 0
+    for name in os.listdir(JOBS_DIR):
+        job_id = name[:-len('.json')]
+        if not name.endswith('.json') or job_id in _owned_jobs or not _JOB_ID.match(job_id):
+            continue
+        job = _read_job(job_id)
+        if job and job.get('status') in ('queued', 'running'):
+            job['status'] = 'interrupted'
+            job.pop('current_file', None)
+            job.setdefault('errors', []).append(
+                'The application stopped before this job finished. Resume it to process the remaining files.')
+            _write_job(job_id, job)
+            count += 1
+    return count
+
+
+def resume_job(job_id: str) -> bool:
+    """Re-run an interrupted filter job on the files it had not finished."""
+    with _resume_lock:  # a double click must not start the job twice
+        job = _read_job(job_id)
+        if not job or job.get('status') != 'interrupted' or not isinstance(job.get('upload_ids'), list):
+            return False
+        finished = {outcome.get('upload_id') for outcome in job.get('outcomes', [])}
+        remaining = [upload_id for upload_id in job['upload_ids'] if upload_id not in finished]
+        job['status'] = 'queued'
+        _write_job(job_id, job)
+        _submit(job_id, remaining, bool(job.get('stats', {}).get('bypass_mode')))
+        return True
 
 def get_job_status(job_id: str) -> Optional[Dict[str, Any]]:
     return _read_job(job_id)
@@ -163,11 +210,23 @@ def _process_filter_job_inner(job_id: str, upload_ids: List[str], skip_filter: b
                 raw_subscribers = upload.get('subscriber_ips') or ''
                 if isinstance(raw_subscribers, str):
                     subscriber_ips = [ip.strip() for ip in raw_subscribers.split(',') if ip.strip()]
+                expected = upload.get('capture_packet_count') or 0
+
+                def report(packets_read, upload_id=upload_id, expected=expected):
+                    job_data['current_file'] = {'upload_id': upload_id, 'packets_read': packets_read,
+                                                'packets_total': expected or None}
+                    if expected and job_data['total_files']:
+                        fraction = min(packets_read / expected, 0.99)
+                        job_data['progress_pct'] = round(
+                            (job_data['processed_files'] + fraction) / job_data['total_files'] * 100, 1)
+                    _write_job(job_id, job_data)
+
                 stats, packets, _, crypto_data = process_pcap_to_whatsapp_packets(
                     upload['stored_path'],
                     keep_all_traffic=skip_filter,
                     capture_id=upload_id,
                     explicit_subscriber_ips=subscriber_ips,
+                    progress=report,
                 )
                 
             # ── 2. Evidence handling ────────────────────────────────────
@@ -218,6 +277,13 @@ def _process_filter_job_inner(job_id: str, upload_ids: List[str], skip_filter: b
                     update_filtered_evidence(upload_id, status='no_whatsapp_match')
                     outcome_status = 'no_whatsapp_match'
                 
+            # Stats are complete only after the packet generator was consumed above.
+            if stats.get('capture_damage'):
+                job_data['errors'].append(
+                    f"{upload['filename']}: capture damaged ({stats['capture_damage']}); "
+                    f"analysed the {stats.get('packet_count', 0)} packets before it."
+                )
+
             # ── 3. Crypto flows ─────────────────────────────────────────
             if not skip_filter and file_format not in ('json', 'csv'):
                 c_flows, c_events = crypto_data
@@ -276,6 +342,7 @@ def _process_filter_job_inner(job_id: str, upload_ids: List[str], skip_filter: b
             'status':    outcome_status,
         })
             
+        job_data.pop('current_file', None)
         job_data['processed_files'] += 1
         job_data['progress_pct'] = round((job_data['processed_files'] / job_data['total_files']) * 100, 1) if job_data['total_files'] else 100.0
         _write_job(job_id, job_data)

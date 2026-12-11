@@ -2,6 +2,10 @@ import struct
 import json
 from typing import Dict, Any, List, Tuple, Optional
 
+from src.quic_decrypt import (
+    crypto_frames, decrypt_initial_packets, initial_version, long_header_dcid, reassemble,
+)
+
 # IANA TLS Supported Groups — confirmed against registry 2026-09
 PQC_GROUPS = {
     0x11EC: ('X25519MLKEM768',           'hybrid_pqc'),  # production
@@ -113,6 +117,8 @@ def parse_tls_client_hello(payload: bytes) -> Optional[Dict[str, Any]]:
         'sig_algs': [],
         'ext_ids': [],
         'alpn': [],
+        'supported_versions': [],
+        'sni': None,
         'has_sni': 0,
         'has_ech': 0,
         'has_psk': 0,
@@ -168,8 +174,15 @@ def parse_tls_client_hello(payload: bytes) -> Optional[Dict[str, Any]]:
         ext_data = payload[idx:idx+ext_len]
         raw_ext_ids.append(ext_type)
         
-        if ext_type == 0:  # server_name
+        if ext_type == 0:  # server_name: list_len(2) name_type(1) name_len(2) name
             result['has_sni'] = 1
+            if len(ext_data) >= 5 and ext_data[2] == 0:
+                name_len = struct.unpack('!H', ext_data[3:5])[0]
+                result['sni'] = ext_data[5:5 + name_len].decode('ascii', errors='ignore').lower() or None
+        elif ext_type == 0x002b and ext_data:  # supported_versions: len(1) + 2-byte versions
+            versions = [struct.unpack('!H', ext_data[i:i + 2])[0]
+                        for i in range(1, min(1 + ext_data[0], len(ext_data)) - 1, 2)]
+            result['supported_versions'] = [f"0x{v:04X}" for v in _filter_grease(versions)]
         elif ext_type == 0x000a:  # supported_groups
             if len(ext_data) >= 2:
                 g_len = struct.unpack('!H', ext_data[0:2])[0]
@@ -278,9 +291,10 @@ def parse_tls_server_hello(payload: bytes) -> Optional[Dict[str, Any]]:
         elif ext_type == 0x0033: # key_share
             if len(ext_data) >= 2:
                 result['key_share_group'] = f"0x{struct.unpack('!H', ext_data[0:2])[0]:04X}"
-                # For HRR, key_share_len isn't the size of the share, there is no share, just the group
-                if not result['is_hrr']:
-                    result['key_share_len'] = len(ext_data) - 2 # group ID is 2 bytes
+                # ServerHello KeyShareEntry: group(2) + key_exchange length(2) + key.
+                # An HRR names only the group.
+                if not result['is_hrr'] and len(ext_data) >= 4:
+                    result['key_share_len'] = struct.unpack('!H', ext_data[2:4])[0]
         elif ext_type == 41: # pre_shared_key
             result['psk_selected'] = 1
             
@@ -289,72 +303,127 @@ def parse_tls_server_hello(payload: bytes) -> Optional[Dict[str, Any]]:
     return result
 
 
-def extract_wa_noise_handshake(flow: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    client_ip = flow.get('client_ip')
-    sorted_pkts = sorted(flow['packets'], key=lambda p: p.get('timestamp', 0))
-    
-    c2s_stream = b''.join(
-        p.get('_raw_tcp_payload', b'')
-        for p in sorted_pkts
-        if p.get('src_ip') == client_ip and p.get('_raw_tcp_payload')
-    )
-    s2c_stream = b''.join(
-        p.get('_raw_tcp_payload', b'')
-        for p in sorted_pkts
-        if p.get('dst_ip') != client_ip and p.get('_raw_tcp_payload')
-    )
-    
-    pos = -1
-    for preamble in (b'ED', b'WA'):
-        pos = c2s_stream.find(preamble)
-        if pos >= 0:
+STREAM_PREFIX_LIMIT = 65536  # handshakes only; application data beyond this is ignored
+
+
+def tcp_stream_prefix(packets: List[Dict[str, Any]], src_ip: Optional[str], src_port: Optional[int],
+                      limit: int = STREAM_PREFIX_LIMIT) -> Tuple[bytes, List[Tuple[int, Any]]]:
+    """Reassemble the first `limit` bytes one TCP endpoint sent, by sequence number.
+
+    Retransmissions and reordering are handled; reassembly stops at the first
+    gap (a lost segment). Returns (stream, [(stream_offset, packet_no), ...]).
+    """
+    base, segments = None, []
+    for p in packets:
+        if p.get('src_ip') != src_ip or p.get('src_port') != src_port or p.get('tcp_seq') is None:
+            continue
+        if 'SYN' in (p.get('tcp_udp_flags') or ''):
+            base = (p['tcp_seq'] + 1) & 0xFFFFFFFF
+        elif p.get('_raw_tcp_payload'):
+            segments.append((p['tcp_seq'], p['_raw_tcp_payload'], p.get('packet_no')))
+    if not segments:
+        return b'', []
+    if base is None:
+        base = segments[0][0]  # no SYN captured: start at the first data seen
+    chunks, frame_map = [], []
+    for seq, data, packet_no in segments:
+        offset = (seq - base) & 0xFFFFFFFF
+        if offset < limit:  # also drops data from before the base (wrapped to a huge offset)
+            chunks.append((offset, data))
+            frame_map.append((offset, packet_no))
+    return reassemble(chunks, limit), sorted(frame_map, key=lambda item: item[0])
+
+
+def _frame_at(frame_map: List[Tuple[int, Any]], offset: int) -> Any:
+    """Packet holding `offset`; for retransmitted copies, the first one captured."""
+    found, found_start = None, -1
+    for start, packet_no in frame_map:  # sorted by offset, stable in capture order
+        if start > offset:
             break
-    if pos == -1:
-        return None
-    
-    idx = pos + 4
-    
-    max_frame_size = 0
-    frames_seen = 0
-    while idx + 3 <= len(c2s_stream):
-        msg_len = int.from_bytes(c2s_stream[idx:idx+3], 'big')
+        if start > found_start:
+            found, found_start = packet_no, start
+    return found
+
+
+def _split_handshake_messages(data: bytes) -> List[Tuple[int, bytes]]:
+    """Split a handshake byte stream into (offset, message); the last may be partial."""
+    out, idx = [], 0
+    while idx + 4 <= len(data):
+        msg_len = int.from_bytes(data[idx + 1:idx + 4], 'big')
+        out.append((idx, data[idx:idx + 4 + msg_len]))
+        idx += 4 + msg_len
+    return out
+
+
+def _tls_record_handshakes(stream: bytes) -> Tuple[bytes, List[Tuple[int, int]]]:
+    """Strip TLS record headers from the plaintext start of a stream.
+
+    Returns the joined handshake bytes and a map of (handshake_offset,
+    stream_offset). Stops at the first encrypted or non-TLS record.
+    """
+    handshake, offsets, idx = bytearray(), [], 0
+    while idx + 5 <= len(stream):
+        content_type, major = stream[idx], stream[idx + 1]
+        length = int.from_bytes(stream[idx + 3:idx + 5], 'big')
+        if major != 3 or content_type not in (20, 22):
+            break
+        if content_type == 22:
+            offsets.append((len(handshake), idx + 5))
+            handshake += stream[idx + 5:idx + 5 + length]
+        idx += 5 + length
+    return bytes(handshake), offsets
+
+
+def _stream_offset(offsets: List[Tuple[int, int]], hs_offset: int) -> int:
+    stream_offset = 0
+    for hs_start, st_start in offsets:
+        if hs_start > hs_offset:
+            break
+        stream_offset = st_start + (hs_offset - hs_start)
+    return stream_offset
+
+
+def _wa_prologue_end(stream: bytes) -> Optional[int]:
+    """End of the WhatsApp prologue at stream offset 0, or None.
+
+    Forms: b'WA' + 2 version bytes, optionally preceded by the edge-routing
+    header b'ED\\x00\\x01' + 3-byte length + routing data.
+    """
+    idx = 0
+    if stream[:4] == b'ED\x00\x01' and len(stream) >= 7:
+        idx = 7 + int.from_bytes(stream[4:7], 'big')
+    return idx + 4 if stream[idx:idx + 2] == b'WA' and len(stream) >= idx + 4 else None
+
+
+def _noise_frame_lengths(stream: bytes, idx: int, max_frames: int = 3) -> List[int]:
+    lengths = []
+    while idx + 3 <= len(stream) and len(lengths) < max_frames:
+        msg_len = int.from_bytes(stream[idx:idx + 3], 'big')
         idx += 3
-        if msg_len == 0: continue
-        if idx + msg_len > len(c2s_stream): break
-        max_frame_size = max(max_frame_size, msg_len)
-        frames_seen += 1
-        idx += msg_len
-        if frames_seen >= 3: break
-    
-    max_s2c_frame = 0
-    s2c_idx = 0
-    s2c_frames = 0
-    s2c_pos = -1
-    for preamble in (b'ED', b'WA'):
-        s2c_pos = s2c_stream.find(preamble)
-        if s2c_pos >= 0:
-            s2c_idx = s2c_pos + 4
+        if msg_len == 0:
+            continue
+        if idx + msg_len > len(stream):
             break
-    if s2c_pos >= 0:
-        while s2c_idx + 3 <= len(s2c_stream) and s2c_frames < 3:
-            msg_len = int.from_bytes(s2c_stream[s2c_idx:s2c_idx+3], 'big')
-            s2c_idx += 3
-            if msg_len == 0: continue
-            if s2c_idx + msg_len > len(s2c_stream): break
-            max_s2c_frame = max(max_s2c_frame, msg_len)
-            s2c_frames += 1
-            s2c_idx += msg_len
-    
-    overall_max = max(max_frame_size, max_s2c_frame)
-    
-    if frames_seen < 1:
+        lengths.append(msg_len)
+        idx += msg_len
+    return lengths
+
+
+def extract_wa_noise_handshake(c2s_stream: bytes, s2c_stream: bytes) -> Optional[Dict[str, Any]]:
+    """Size-only view of the Noise handshake that follows the WhatsApp prologue."""
+    start = _wa_prologue_end(c2s_stream)
+    if start is None:
         return None
-    
+    client_frames = _noise_frame_lengths(c2s_stream, start)
+    if not client_frames:
+        return None
+    # Only the client sends the prologue; server frames start at offset 0.
+    overall_max = max(client_frames + _noise_frame_lengths(s2c_stream, 0))
+
     pqc_state = 'size_bounded_negative' if overall_max < 768 else 'unresolved'
     basis = (f'Max Noise message {overall_max}B < 768B ML-KEM minimum'
              if overall_max < 768 else
              f'Opaque field {overall_max}B >= 768B; cannot rule out ML-KEM')
-    
     return {
         'wa_max_opaque_len': overall_max,
         'wa_ephemeral_key_len': 32,
@@ -367,9 +436,95 @@ def extract_wa_noise_handshake(flow: Dict[str, Any]) -> Optional[Dict[str, Any]]
     }
 
 
+def _quic_crypto_streams(packets: List[Dict[str, Any]]) -> Tuple[bytes, bytes, Optional[int], Optional[bytes], Any]:
+    """Decrypt a flow's Initial packets and rebuild both CRYPTO streams.
+
+    A datagram is from the client when it decrypts with client keys derived
+    from its own DCID; server Initials use the latest client DCID (this also
+    follows a Retry). No role inference is needed.
+    """
+    client_frames, server_frames = [], []
+    dcid, version, first_client_no = None, None, None
+    for p in sorted(packets, key=lambda pkt: pkt.get('timestamp') or 0):
+        datagram = p.get('_quic_initial')
+        if not datagram:
+            continue
+        own_dcid = long_header_dcid(datagram)
+        clear = decrypt_initial_packets(datagram, own_dcid, is_client=True) if own_dcid is not None else []
+        if clear:
+            dcid, version = own_dcid, initial_version(datagram)
+            first_client_no = first_client_no or p.get('packet_no')
+            for text in clear:
+                client_frames.extend(crypto_frames(text))
+        elif dcid is not None:
+            for text in decrypt_initial_packets(datagram, dcid, is_client=False):
+                server_frames.extend(crypto_frames(text))
+    return reassemble(client_frames), reassemble(server_frames), version, dcid, first_client_no
+
+
+def analyze_flow_handshakes(flow: Dict[str, Any]) -> Dict[str, Any]:
+    """Parse the flow's TLS / QUIC / WhatsApp-Noise handshake from reassembled streams.
+
+    Cached on the flow, because the pipeline (for SNI) and the crypto
+    extractor both need it.
+    """
+    if '_handshakes' in flow:
+        return flow['_handshakes']
+    packets = flow.get('packets', [])
+    result: Dict[str, Any] = {'transport': 'unknown', 'ch': None, 'ch_frame_no': None, 'sh': None,
+                              'sh_frame_no': None, 'hrr': None, 'noise': None, 'sni': None,
+                              'quic_version': None, 'quic_dcid': None}
+    messages: List[Tuple[bytes, Any]] = []  # (handshake message, frame number)
+
+    if flow.get('protocol_type') == 'TCP':
+        streams = [tcp_stream_prefix(packets, flow.get('client_ip'), flow.get('client_port')),
+                   tcp_stream_prefix(packets, flow.get('server_ip'), flow.get('server_port'))]
+        for stream, frame_map in streams:
+            handshake, offsets = _tls_record_handshakes(stream)
+            for hs_offset, message in _split_handshake_messages(handshake):
+                messages.append((message, _frame_at(frame_map, _stream_offset(offsets, hs_offset))))
+        if messages or any(p.get('is_tls') for p in packets):
+            result['transport'] = 'tls_tcp'
+        else:
+            # The prologue marks the real client even if role inference guessed wrong.
+            (a, _), (b, _) = streams
+            noise = extract_wa_noise_handshake(a, b) or extract_wa_noise_handshake(b, a)
+            if noise:
+                result['transport'], result['noise'] = 'wa_framed', noise
+    elif any(p.get('quic_version') for p in packets):
+        result['transport'] = 'quic'
+        client_stream, server_stream, version, dcid, frame_no = _quic_crypto_streams(packets)
+        if version is not None:
+            result['quic_version'], result['quic_dcid'] = f"0x{version:08X}", dcid.hex()
+        for stream in (client_stream, server_stream):
+            messages.extend((message, frame_no) for _offset, message in _split_handshake_messages(stream))
+
+    client_hellos = 0
+    for message, frame_no in messages:
+        if message[0] == 1:
+            client_hellos += 1
+            ch = parse_tls_client_hello(message)
+            if ch and result['ch'] is None:  # the first ClientHello carries the initial offer
+                result['ch'], result['ch_frame_no'] = ch, frame_no
+        elif message[0] == 2:
+            sh = parse_tls_server_hello(message)
+            if not sh:
+                continue
+            if sh.get('is_hrr'):
+                result['hrr'] = sh
+            elif result['sh'] is None:
+                result['sh'], result['sh_frame_no'] = sh, frame_no
+    result['client_hello_count'] = client_hellos
+    if result['ch']:
+        result['sni'] = result['ch'].get('sni')
+    flow['_handshakes'] = result
+    return result
+
+
 def classify_pqc_state(ch: Optional[Dict[str, Any]], sh: Optional[Dict[str, Any]], hrr: Optional[Dict[str, Any]], direction_coverage: str) -> Tuple[str, str]:
-    # Use second ServerHello if HRR occurred
-    active_sh = hrr if hrr else sh
+    # After a HelloRetryRequest the real ServerHello carries the negotiated
+    # share; the HRR alone only names the group the server asked for.
+    active_sh = sh if sh else hrr
     
     if direction_coverage != 'both' and not active_sh:
         return 'incomplete_capture', 'One-directional capture without ServerHello'
@@ -423,28 +578,13 @@ def classify_pqc_state(ch: Optional[Dict[str, Any]], sh: Optional[Dict[str, Any]
     return 'not_observed', 'both hellos seen; no PQC codepoint in supported_groups or key_share'
 
 
-def detect_transport(flow: Dict[str, Any]) -> str:
-    protocol = flow.get("protocol_type", "")
-    if protocol == "UDP":
-        if any(p.get("quic_version") for p in flow["packets"]):
-            return "quic"
-    elif protocol == "TCP":
-        for p in flow["packets"]:
-            if p.get("is_tls"):
-                return "tls_tcp"
-        for p in flow["packets"]:
-            if p.get("wa_header_seen"):
-                return "wa_framed"
-    return "unknown"
-
-
-
 def extract_crypto_flows(flows: List[Dict[str, Any]], upload_id: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     crypto_flows = []
     crypto_events = []
     
     for flow in flows:
-        transport = detect_transport(flow)
+        handshakes = analyze_flow_handshakes(flow)
+        transport = handshakes['transport']
         
         # Determine direction coverage based on SYN/SYN-ACK or just traffic presence
         client_ip = flow.get('client_ip')
@@ -465,10 +605,10 @@ def extract_crypto_flows(flows: List[Dict[str, Any]], upload_id: str) -> Tuple[L
             'upload_id': upload_id,
             'transport': transport,
             'ip_version': 4 if ':' not in flow.get('endpoint_a_ip', '') else 6,
-            'server_ip': flow.get('endpoint_b_ip'),
-            'server_port': flow.get('endpoint_b_port'),
-            'client_ip': flow.get('endpoint_a_ip'),
-            'client_port': flow.get('endpoint_a_port'),
+            'server_ip': flow.get('server_ip'),
+            'server_port': flow.get('server_port'),
+            'client_ip': client_ip,
+            'client_port': flow.get('client_port'),
             'direction_coverage': coverage,
             'start_seen': 1 if flow.get('session_start_confirmed') else 0,
             'evidence_tier': 1 if transport in ('tls_tcp', 'quic') else (2 if transport == 'wa_framed' else 3),
@@ -477,26 +617,16 @@ def extract_crypto_flows(flows: List[Dict[str, Any]], upload_id: str) -> Tuple[L
             'duration_s': (flow.get('last_seen', 0) - flow.get('first_seen', 0)),
             'total_packets': len(flow['packets']),
             'total_bytes': sum(p.get('length', 0) for p in flow['packets']),
-            'server_name': next((p.get('sni') for p in flow['packets'] if p.get('sni')), None),
-            'name_source': 'sni' if any(p.get('sni') for p in flow['packets']) else 'none'
+            'server_name': handshakes['sni'] or next((p.get('sni') for p in flow['packets'] if p.get('sni')), None),
+            'ch_frame_no': handshakes['ch_frame_no'],
+            'sh_frame_no': handshakes['sh_frame_no'],
+            'quic_version': handshakes['quic_version'],
+            'quic_dcid': handshakes['quic_dcid'],
         }
-        
-        ch_data, sh_data, hrr_data, wa_data = None, None, None, None
-        
-        for p in flow['packets']:
-            if 'tls_client_hello' in p and not ch_data:
-                ch_data = p['tls_client_hello']
-                cf['ch_frame_no'] = p.get('packet_no')
-            if 'tls_server_hello' in p:
-                sh = p['tls_server_hello']
-                if sh.get('is_hrr'):
-                    hrr_data = sh
-                elif not sh_data:
-                    sh_data = sh
-                    cf['sh_frame_no'] = p.get('packet_no')
-                    
-        if transport == 'wa_framed':
-            wa_data = extract_wa_noise_handshake(flow)
+        cf['name_source'] = 'sni' if cf['server_name'] else 'none'
+
+        ch_data, sh_data, hrr_data = handshakes['ch'], handshakes['sh'], handshakes['hrr']
+        wa_data = handshakes['noise']
                 
         # Fill CH data
         if ch_data:
@@ -529,7 +659,7 @@ def extract_crypto_flows(flows: List[Dict[str, Any]], upload_id: str) -> Tuple[L
             if any(int(v, 16) == 0x0303 for v in ch_versions_raw if v): cf['flag_offers_tls12'] = 1
 
         # Fill SH data
-        active_sh = hrr_data if hrr_data else sh_data
+        active_sh = sh_data if sh_data else hrr_data
         if active_sh:
             cf['server_hello_complete'] = 1 if active_sh.get('complete') else 0
             cf['sh_neg_version'] = active_sh.get('neg_version')
@@ -602,7 +732,7 @@ def extract_crypto_flows(flows: List[Dict[str, Any]], upload_id: str) -> Tuple[L
             cf['pqc_state'] = wa_data.get('pqc_state', 'unresolved')
             cf['pqc_basis'] = wa_data.get('pqc_basis', 'WA framed payload analysis')
         elif transport in ('tls_tcp', 'quic'):
-            if transport == 'quic' and not (ch_data or sh_data):
+            if transport == 'quic' and not (ch_data or sh_data or hrr_data):
                 state = 'incomplete_capture'
                 basis = 'quic_initial_not_decrypted'
             else:

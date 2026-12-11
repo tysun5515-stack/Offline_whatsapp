@@ -148,7 +148,7 @@ def build_evidence_trail(packet: Dict[str, Any]) -> Dict[str, Any]:
     if endpoint_role_source:
         evidence.append({"signal": "endpoint_role_resolution", "label": "Endpoint Role Resolution", "explanation": f"Roles resolved using {endpoint_role_source.replace('_', ' ')}" + (f"; matched Meta endpoint {matched_meta_ip}." if matched_meta_ip else "."), "strength": "HIGH" if endpoint_role_source == "meta_cidr" else "NEUTRAL", "status": "passed" if endpoint_role_source == "meta_cidr" else "neutral"})
     if acceptance_reason:
-        evidence.append({"signal": "acceptance_reason", "label": "Filter Acceptance Decision", "explanation": f"Flow retained because of {acceptance_reason.replace('_', ' ')}.", "strength": "HIGH" if acceptance_reason == "cidr_strong" else "MEDIUM", "status": "passed"})
+        evidence.append({"signal": "acceptance_reason", "label": "Filter Acceptance Decision", "explanation": f"Flow retained because of {acceptance_reason.replace('_', ' ')}.", "strength": "HIGH" if acceptance_reason in ("cidr_corroborated", "domain_strong", "dns_correlated_whatsapp", "whatsapp_stun_fingerprint", "cidr_strong") else "MEDIUM", "status": "passed"})
     # Evidence 1: IP & Infrastructure Match
     if meta_matched_ip:
         evidence.append({

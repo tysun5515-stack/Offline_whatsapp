@@ -85,7 +85,7 @@ foreach ($required in @(
 }
 
 $basePython = Resolve-Python312
-Install-Environment -BasePython $basePython -EnvironmentPath (Join-Path $projectRoot ".venv") -LockFile $primaryLock -ImportNames @("flask", "werkzeug", "jinja2", "cryptography", "geoip2")
+Install-Environment -BasePython $basePython -EnvironmentPath (Join-Path $projectRoot ".venv") -LockFile $primaryLock -ImportNames @("flask", "werkzeug", "jinja2", "cryptography", "geoip2", "waitress")
 
 if (-not $SkipHarness) {
     Install-Environment -BasePython $basePython -EnvironmentPath (Join-Path $projectRoot "whatsapp_ai_harness\.venv") -LockFile $harnessLock -ImportNames @("flask", "langgraph", "reportlab", "waitress")

@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: "If you use this software in research, please cite it as below."
+title: "WhatsApp Offline Traffic Analyzer"
+abstract: >-
+  Offline, evidence-backed analysis of PCAP/PCAPNG captures that identifies
+  WhatsApp-associated encrypted traffic (chat, media, voice and video calls)
+  and records the TLS, QUIC and Noise handshake cryptography it observes,
+  including post-quantum key-exchange readiness. It does not decrypt content.
+type: software
+authors:
+  - alias: "Shubhamm5515"
+repository-code: "https://github.com/tysun5515-stack/Offline_whatsapp"
+license: Apache-2.0
+version: "0.2.0"
+keywords:
+  - network forensics
+  - pcap
+  - whatsapp
+  - encrypted traffic analysis
+  - post-quantum cryptography
+  - tls
+  - quic

@@ -23,6 +23,7 @@ class RepositoryHygieneTests(unittest.TestCase):
             "Jinja2": "src/webapp/report_generator.py",
             "cryptography": "src/quic_decrypt.py",
             "geoip2": "src/geolocation.py",
+            "waitress": "src/webapp/app.py",
         }
         requirements = {
             line.split("==", 1)[0]

@@ -6,11 +6,12 @@ first observed packet contains suitable protocol evidence.
 
 import hashlib
 import ipaddress
-from typing import Any, Dict, List, Optional, Tuple, Iterator
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 from src import whatsapp_filter as wf
 from src.traffic_utils import extract_bursts
 from src.os_fingerprint import detect_os_hint
+from src.tls_crypto_analyzer import STREAM_PREFIX_LIMIT
 
 
 def is_private(ip_str: Optional[str]) -> bool:
@@ -143,9 +144,41 @@ def create_new_flow(
 
 def _is_media_flow(server_port: Optional[int]) -> bool:
     """Port-based heuristic for whether a flow is media traffic."""
-    if server_port in wf.WHATSAPP_MEDIA_PORTS:
-        return True
-    return False
+    return server_port in wf.WHATSAPP_MEDIA_PORTS
+
+
+SWEEP_INTERVAL_S = 5.0  # capture-time seconds between idle-flow sweeps
+# After a RST, keep the flow open briefly so in-flight ACKs/retransmissions
+# join it instead of becoming one-packet ghost flows.
+RESET_LINGER_S = 2.0
+# Payload bytes kept per direction: enough to rebuild handshakes, with room for retransmissions.
+HANDSHAKE_PAYLOAD_BYTES = 2 * STREAM_PREFIX_LIMIT
+
+
+def _flow_timeout(flow: Dict[str, Any], os_hint: Optional[str]) -> float:
+    """Per-flow, media-aware, OS-aware inactivity timeout."""
+    if flow.get("reset_seen"):
+        return RESET_LINGER_S
+    if flow["protocol_type"] == "UDP":
+        ports = {flow["client_port"], flow["server_port"]}
+        if 443 in ports:
+            return 30.0  # QUIC CDN session — give it a long timeout
+        if any(p is not None and 1024 <= p <= 65535 for p in ports):
+            return 10.0
+        return 30.0
+    return wf.resolve_timeout(os_hint or "unknown", is_media_flow=_is_media_flow(flow["server_port"]))
+
+
+def _add_packet(flow: Dict[str, Any], packet: Dict[str, Any]) -> None:
+    """Append a packet, dropping payload bytes once the handshake window is covered."""
+    flow["packets"].append(packet)
+    if packet.get("_raw_tcp_payload"):
+        side = (packet["src_ip"], packet["src_port"])
+        kept = flow.setdefault("_payload_kept", {})
+        if kept.get(side, 0) >= HANDSHAKE_PAYLOAD_BYTES:
+            del packet["_raw_tcp_payload"]
+        else:
+            kept[side] = kept.get(side, 0) + len(packet["_raw_tcp_payload"])
 
 
 def rebuild_flows(
@@ -155,135 +188,41 @@ def rebuild_flows(
     os_hint: Optional[str] = None,
     explicit_subscriber_ips: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """
-    Groups packet records into flows and computes statistics.
-    """
+    """Group in-memory packet records (CSV/JSON imports) into flows, ordered by start time."""
     ip_packets = [p for p in packet_records if p["src_ip"] is not None and p["dst_ip"] is not None]
     ip_packets.sort(key=lambda x: x["timestamp"])
-
     if os_hint is None:
         os_hint, _ = detect_os_hint(ip_packets)
-
-    active_flows: Dict[Tuple, Dict[str, Any]] = {}
-    completed_flows: List[Dict[str, Any]] = []
-    explicit_subscribers = set(explicit_subscriber_ips or [])
-
-    for packet in ip_packets:
-        src_ip = packet["src_ip"]
-        dst_ip = packet["dst_ip"]
-        src_port = packet["src_port"]
-        dst_port = packet["dst_port"]
-        protocol = packet["protocol"]
-
-        # Coalesce missing ports so endpoint tuple ordering remains stable.
-        # TypeError on non-TCP/UDP traffic (ICMP, IGMP, etc.) where ports are None.
-        if (src_ip, src_port or 0) < (dst_ip, dst_port or 0):
-            key = (src_ip, src_port, dst_ip, dst_port, protocol)
-        else:
-            key = (dst_ip, dst_port, src_ip, src_port, protocol)
-
-        if key in active_flows:
-            flow = active_flows[key]
-            last_pkt = flow["packets"][-1]
-            gap = packet["timestamp"] - last_pkt["timestamp"]
-
-            flags = packet.get("tcp_udp_flags") or ""
-            is_bare_syn = protocol == "TCP" and "SYN" in flags and "ACK" not in flags
-            if is_bare_syn:
-                completed_flows.append(flow)
-                active_flows[key] = create_new_flow(packet, key, explicit_subscribers)
-                continue
-
-            # Per-flow, media-aware, OS-aware timeout
-            is_media = _is_media_flow(flow["server_port"])
-            if protocol == "UDP":
-                ports = {src_port, dst_port}
-                if 443 in ports:
-                    timeout = 30.0  # QUIC CDN session — give it a long timeout
-                elif any(p is not None and 1024 <= p <= 65535 for p in ports):
-                    timeout = 10.0
-                else:
-                    timeout = 30.0
-            else:
-                timeout = wf.resolve_timeout(os_hint, is_media_flow=is_media)
-
-            if gap > timeout:
-                completed_flows.append(flow)
-                new_flow = create_new_flow(packet, key, explicit_subscribers)
-                active_flows[key] = new_flow
-            else:
-                flow["packets"].append(packet)
-                if protocol == "TCP":
-                    if "RST" in flags:
-                        completed_flows.append(flow)
-                        del active_flows[key]
-                    elif "FIN" in flags:
-                        flow["fin_endpoints"].add((src_ip, src_port))
-                        # Retain the final ACK. A later bare SYN or timeout
-                        # starts the next instance of this reused tuple.
-        else:
-            new_flow = create_new_flow(packet, key, explicit_subscribers)
-            active_flows[key] = new_flow
-
-    completed_flows.extend(active_flows.values())
-    completed_flows.sort(key=lambda x: x["start_time"])
-
-    for idx, flow in enumerate(completed_flows, start=1):
-        packets = flow["packets"]
-        packet_count = len(packets)
-
-        # Derive the observed span from packet timestamps.
-        # so that pipeline.py gets accurate flow_duration (was always 1.0s before).
-        timestamps = [p["timestamp"] for p in packets if p.get("timestamp") is not None]
-        first_seen = min(timestamps) if timestamps else 0.0
-        last_seen = max(timestamps) if timestamps else 0.0
-        duration_s = max(0.0, last_seen - first_seen)
-
-        # Statistics computation
-        lengths = [p["length"] for p in packets]
-        capture_flow_id = hashlib.sha256(
-            f"{pcap_id}|{idx}|{first_seen:.9f}|{flow['key']}".encode("utf-8")
-        ).hexdigest()[:24]
-        endpoint_a_ip = flow["endpoint_a_ip"]
-        a_to_b_packets = [p for p in packets if p.get("src_ip") == endpoint_a_ip]
-        b_to_a_packets = [p for p in packets if p.get("src_ip") != endpoint_a_ip]
-        flow.update({
-            "flow_id": f"{pcap_id}:{capture_flow_id}",
-            "flow_instance": idx,
-            "pcap_id": pcap_id,
-            "packet_count": packet_count,
-            "first_seen": first_seen,
-            "last_seen": last_seen,
-            "duration_s": duration_s,
-            "average_packet_size": sum(lengths) / packet_count if packet_count > 0 else 0.0,
-            "maximum_packet_size": max(lengths) if packet_count > 0 else 0,
-            "minimum_packet_size": min(lengths) if packet_count > 0 else 0,
-            "a_to_b_packets": len(a_to_b_packets),
-            "b_to_a_packets": len(b_to_a_packets),
-            "a_to_b_bytes": sum(p.get("length", 0) for p in a_to_b_packets),
-            "b_to_a_bytes": sum(p.get("length", 0) for p in b_to_a_packets),
-        })
-
-        flow.pop("fin_endpoints", None)
-
-        flow["burst_count"] = len(extract_bursts(packets, threshold=burst_threshold))
-
-    return completed_flows
-
+    flows = list(rebuild_flows_stream(iter(ip_packets), pcap_id, burst_threshold, os_hint, explicit_subscriber_ips))
+    flows.sort(key=lambda x: x["start_time"])
+    return flows
 
 
 def rebuild_flows_stream(
     packet_stream: Iterator[Dict[str, Any]],
     pcap_id: str,
     burst_threshold: float = 1.0,
-    os_hint: Optional[str] = None,
+    os_hint: Union[None, str, Callable[[], Optional[str]]] = None,
     explicit_subscriber_ips: Optional[List[str]] = None,
 ) -> Iterator[Dict[str, Any]]:
-    """Yields completed flows as they finish based on inactivity timeouts."""
+    """Yield flows as they finish.
+
+    Every SWEEP_INTERVAL_S of capture time, flows idle past their timeout are
+    finished and yielded, so memory holds only active flows. `os_hint` may be
+    a callable, for a hint that is detected while the capture is being read.
+    """
     active_flows: Dict[Tuple, Dict[str, Any]] = {}
     explicit_subscribers = set(explicit_subscriber_ips or [])
-    
+    current_os_hint = os_hint if callable(os_hint) else (lambda: os_hint)
     flow_instance_counter = 0
+    last_sweep: Optional[float] = None
+
+    def start_flow(packet: Dict[str, Any], key: Tuple) -> Dict[str, Any]:
+        flow = create_new_flow(packet, key, explicit_subscribers)
+        flow["packets"] = []
+        _add_packet(flow, packet)
+        active_flows[key] = flow
+        return flow
 
     def finalize_flow(flow: Dict[str, Any]) -> Dict[str, Any]:
         nonlocal flow_instance_counter
@@ -321,6 +260,8 @@ def rebuild_flows_stream(
         })
 
         flow.pop("fin_endpoints", None)
+        flow.pop("_payload_kept", None)
+        flow.pop("reset_seen", None)
         flow["burst_count"] = len(extract_bursts(packets, threshold=burst_threshold))
         return flow
 
@@ -329,53 +270,48 @@ def rebuild_flows_stream(
         dst_ip = packet.get("dst_ip")
         if not src_ip or not dst_ip:
             continue
-            
+
+        now = packet["timestamp"]
+        if last_sweep is None:
+            last_sweep = now
+        elif now - last_sweep >= SWEEP_INTERVAL_S:
+            last_sweep = now
+            hint = current_os_hint()
+            idle = [key for key, flow in active_flows.items()
+                    if now - flow["packets"][-1]["timestamp"] > _flow_timeout(flow, hint)]
+            for key in idle:
+                yield finalize_flow(active_flows.pop(key))
+
         src_port = packet.get("src_port")
         dst_port = packet.get("dst_port")
         protocol = packet.get("protocol")
 
+        # Coalesce missing ports so endpoint tuple ordering remains stable (ICMP etc.).
         if (src_ip, src_port or 0) < (dst_ip, dst_port or 0):
             key = (src_ip, src_port, dst_ip, dst_port, protocol)
         else:
             key = (dst_ip, dst_port, src_ip, src_port, protocol)
 
-        if key in active_flows:
-            flow = active_flows[key]
-            last_pkt = flow["packets"][-1]
-            gap = packet["timestamp"] - last_pkt["timestamp"]
+        flow = active_flows.get(key)
+        if flow is None:
+            start_flow(packet, key)
+            continue
 
-            flags = packet.get("tcp_udp_flags") or ""
-            is_bare_syn = protocol == "TCP" and "SYN" in flags and "ACK" not in flags
-            if is_bare_syn:
-                yield finalize_flow(flow)
-                active_flows[key] = create_new_flow(packet, key, explicit_subscribers)
-                continue
+        flags = packet.get("tcp_udp_flags") or ""
+        is_bare_syn = protocol == "TCP" and "SYN" in flags and "ACK" not in flags
+        gap = now - flow["packets"][-1]["timestamp"]
+        if is_bare_syn or gap > _flow_timeout(flow, current_os_hint()):
+            yield finalize_flow(flow)
+            start_flow(packet, key)
+            continue
 
-            is_media = _is_media_flow(flow["server_port"])
-            if protocol == "UDP":
-                ports = {src_port, dst_port}
-                if 443 in ports:
-                    timeout = 30.0
-                elif any(p is not None and 1024 <= p <= 65535 for p in ports):
-                    timeout = 10.0
-                else:
-                    timeout = 30.0
-            else:
-                timeout = wf.resolve_timeout(os_hint or 'unknown', is_media_flow=is_media)
-
-            if gap > timeout:
-                yield finalize_flow(flow)
-                active_flows[key] = create_new_flow(packet, key, explicit_subscribers)
-            else:
-                flow["packets"].append(packet)
-                if protocol == "TCP":
-                    if "RST" in flags:
-                        yield finalize_flow(flow)
-                        del active_flows[key]
-                    elif "FIN" in flags:
-                        flow["fin_endpoints"].add((src_ip, src_port))
-        else:
-            active_flows[key] = create_new_flow(packet, key, explicit_subscribers)
+        _add_packet(flow, packet)
+        if protocol == "TCP":
+            if "RST" in flags:
+                flow["reset_seen"] = True  # finished by the sweep after RESET_LINGER_S
+            elif "FIN" in flags:
+                # Retain the final ACK; a later bare SYN or timeout starts the next instance.
+                flow["fin_endpoints"].add((src_ip, src_port))
 
     # Flush remaining flows
     for flow in active_flows.values():

@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: project
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt pytest
+      - name: Compile check
+        run: python -m compileall -q src tests whatsapp_ai_harness
+      - name: Lint (syntax errors and undefined names)
+        # Not yet run against this code base; make it blocking after the first green run.
+        continue-on-error: true
+        run: |
+          python -m pip install ruff
+          ruff check --select E9,F63,F7,F82 src tests whatsapp_ai_harness
+      - name: Tests
+        run: python -m pytest -q
+      - name: Longer fuzz run
+        env:
+          WA_FUZZ_ITERATIONS: "2000"
+        run: python -m pytest -q tests/test_fuzz.py
